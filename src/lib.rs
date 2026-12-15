@@ -23,10 +23,16 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 /// 同じ未検証状態に対して促す最大回数。
-const MAX_NUDGES: u32 = 2;
+const MAX_NUDGES: u32 = 1;
 
 /// ファイルを書き換えるツール名。
 const WRITE_TOOLS: &[&str] = &["write_file", "edit_file", "apply_patch"];
+
+/// 編集しても検証を促さない拡張子(ドキュメント・ロック・画像など)。
+const NON_CODE_EXTS: &[&str] = &[
+    "md", "mdx", "txt", "rst", "adoc", "lock", "log", "csv", "svg", "png", "jpg", "jpeg", "gif",
+    "webp", "ico", "pdf", "license",
+];
 
 /// 検証コマンドとみなす部分文字列(小文字で比較)。
 const VERIFY_PATTERNS: &[&str] = &[
@@ -111,6 +117,37 @@ fn command_of(tool_input: &str) -> Option<String> {
     None
 }
 
+/// 書き換えツールの入力から、対象ファイルのパスを取り出す。
+fn touched_paths(tool_name: &str, tool_input: &str) -> Vec<String> {
+    let Ok(v) = serde_json::from_str::<Value>(tool_input) else {
+        return Vec::new();
+    };
+    if tool_name == "apply_patch" {
+        let patch = v.get("input").and_then(Value::as_str).unwrap_or("");
+        return patch
+            .lines()
+            .filter_map(|l| {
+                ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "]
+                    .iter()
+                    .find_map(|p| l.strip_prefix(p))
+            })
+            .map(|p| p.trim().to_string())
+            .collect();
+    }
+    ["path", "file_path", "filename"]
+        .iter()
+        .filter_map(|k| v.get(*k).and_then(Value::as_str))
+        .map(str::to_string)
+        .collect()
+}
+
+/// パスがドキュメント等で、検証の対象にならないか。
+fn is_non_code(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or(&name);
+    NON_CODE_EXTS.contains(&ext)
+}
+
 fn is_verify_command(command: &str) -> bool {
     let lower = command.to_lowercase();
     VERIFY_PATTERNS.iter().any(|p| lower.contains(p))
@@ -141,8 +178,12 @@ pub fn suggest_commands(cwd: &str) -> Vec<&'static str> {
 /// ツール実行後の state 更新。
 pub fn on_tool_after(mut state: State, tool_name: &str, tool_input: &str, result: &str, success: bool) -> State {
     if success && WRITE_TOOLS.contains(&tool_name) {
-        state.dirty = true;
-        state.nudges = 0;
+        let paths = touched_paths(tool_name, tool_input);
+        // パスが読めないときは安全側(未検証)に倒す。全部ドキュメントなら無視する。
+        if paths.is_empty() || paths.iter().any(|p| !is_non_code(p)) {
+            state.dirty = true;
+            state.nudges = 0;
+        }
         return state;
     }
     if let Some(cmd) = command_of(tool_input) {
@@ -165,17 +206,18 @@ pub fn on_turn_end(mut state: State, cwd: &str, is_subagent: bool) -> (State, Op
         state.nudges = 0;
         return (state, None);
     }
+    let cmds = suggest_commands(cwd);
+    if cmds.is_empty() {
+        // 検証コマンドの当てがないプロジェクトでは、促しても無駄なので黙って通す。
+        state.dirty = false;
+        state.nudges = 0;
+        return (state, None);
+    }
     state.nudges += 1;
-    let hint = suggest_commands(cwd);
-    let hint = if hint.is_empty() {
-        "このプロジェクトに合う build / lint / test コマンドを選んで".to_string()
-    } else {
-        format!("例: {} など、このプロジェクトの build / lint / test を", hint.join(" / "))
-    };
     let msg = format!(
-        "[dev-gate] 前回の検証以降にファイルを変更していますが、build / lint / test の成功を確認できていません。\
-         完了を報告する前に、{hint}実行し、結果を確認してください。\
-         失敗した場合は原因を直して再実行してください。実行できない事情があるなら、未検証であることを明記して報告してください。"
+        "[dev-gate] 変更後の検証が未確認です。完了報告の前に {} などを実行して結果を確認してください。\
+         実行できないなら、未検証と明記して報告してください。",
+        cmds.join(" / ")
     );
     (state, Some(msg))
 }
@@ -245,7 +287,7 @@ mod tests {
     }
     fn end(state: Value, sub: bool) -> Value {
         json!({"point":"turn.end","state":state,"payload":{},
-               "runtime":{"cwd":"/nonexistent","is_subagent":sub}})
+               "runtime":{"cwd":env!("CARGO_MANIFEST_DIR"),"is_subagent":sub}})
     }
 
     #[test]
@@ -300,5 +342,32 @@ mod tests {
         let st = json!({"dirty":true});
         let (s, _) = process(&tool(st, "bash", r#"{"command":"ls -la"}"#, "ok", true));
         assert!(s.dirty);
+    }
+
+    #[test]
+    fn doc_only_edits_do_not_mark_dirty() {
+        let (s, _) = process(&tool(json!({}), "edit_file", r#"{"path":"README.md"}"#, "ok", true));
+        assert!(!s.dirty);
+        let patch = r#"{"input":"*** Begin Patch\n*** Update File: docs/a.md\n*** End Patch"}"#;
+        let (s, _) = process(&tool(json!({}), "apply_patch", patch, "ok", true));
+        assert!(!s.dirty);
+    }
+
+    #[test]
+    fn code_edits_mark_dirty() {
+        let (s, _) = process(&tool(json!({}), "edit_file", r#"{"path":"src/main.rs"}"#, "ok", true));
+        assert!(s.dirty);
+        let patch = r#"{"input":"*** Begin Patch\n*** Update File: a.md\n*** Update File: b.py\n*** End Patch"}"#;
+        let (s, _) = process(&tool(json!({}), "apply_patch", patch, "ok", true));
+        assert!(s.dirty);
+    }
+
+    #[test]
+    fn project_without_verify_command_is_not_nudged() {
+        let ev = json!({"point":"turn.end","state":{"dirty":true},"payload":{},
+                        "runtime":{"cwd":"/nonexistent"}});
+        let (s, a) = process(&ev);
+        assert!(a.is_empty());
+        assert!(!s.dirty);
     }
 }

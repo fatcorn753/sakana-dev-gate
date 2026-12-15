@@ -7,9 +7,13 @@ An unofficial middleware plugin for Sakana Code. After the agent edits files, it
 
 ## 動き
 
-1. `tool.after_execute`: `write_file` / `edit_file` / `apply_patch` が成功したら「未検証」と記録します。`cargo test`・`npm test`・`pytest`・`go test`・`make test`・`tsc`・`eslint`・`ruff` などの成功で「検証済み」に戻します。出力に失敗らしい文字列(`error:`、`failed` など)があれば成功扱いにしません。
-2. `turn.end`: 未検証のまま終わろうとしたら、`session.continue` で検証を促します。プロジェクト直下の `Cargo.toml`・`package.json`・`pyproject.toml`・`go.mod`・`Makefile` から、実行するコマンドの例も添えます。
-3. 促すのは同じ未検証状態に対して最大 2 回です。それでも検証しなければ通します(無限ループ防止)。サブエージェントには働きません。
+1. `tool.after_execute`: `write_file` / `edit_file` / `apply_patch` でコードを編集したら「未検証」と記録します。`.md`・`.txt`・画像・ロックファイルだけの編集は無視します。`cargo test`・`npm test`・`pytest`・`go test`・`make test`・`tsc`・`eslint`・`ruff` などの成功で「検証済み」に戻します。出力に失敗らしい文字列(`error:`、`failed` など)があれば成功扱いにしません。
+2. `turn.end`: 未検証のまま終わろうとしたら、`session.continue` で検証を促します。プロジェクト直下の `Cargo.toml`・`package.json`・`pyproject.toml`・`go.mod`・`Makefile` から、実行するコマンドの例も添えます。**これらが 1 つも無いプロジェクトでは、何も促しません**(実行するものが無いため)。
+3. 促すのは同じ未検証状態に対して **1 回だけ**です。それでも検証しなければ通します。サブエージェントには働きません。
+
+### トークン消費について
+
+催促 1 回につき、エージェントが 1 ターン余分に動きます(検証コマンドの実行と結果の確認)。空振りを減らすため、ドキュメント編集と検証手段の無いプロジェクトでは動かず、催促も 1 回に絞っています。
 
 プラグインはプロセスを起動できない読み取り専用の Wasm サンドボックスで動くので、テストを自分で走らせることはしません。**監視して催促するだけ**です。ネットワークも書き込みも使いません。
 
@@ -60,8 +64,9 @@ cargo test
 
 ## 制限
 
-- 検証コマンドの判定は、コマンド文字列の部分一致です。独自のスクリプトで検証する場合は認識されず、2 回促したあとに通します。
+- 検証コマンドの判定は、コマンド文字列の部分一致です。独自のスクリプトで検証する場合は認識されず、1 回促したあとに通します。
 - 失敗の判定は、ツールの成功フラグと出力中の文字列に頼ります。
+- `bash` での書き換え(`sed -i`、`>>` など)は編集として数えません。編集ツール(`write_file`・`edit_file`・`apply_patch`)だけを見ています。
 - 動作確認は、sakana 0.2.1 の `bash` ツールと Python プロジェクトで行いました。ほかのツール名や言語では未検証です。
 
 ## ライセンス
