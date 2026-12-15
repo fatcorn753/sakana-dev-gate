@@ -1,0 +1,27 @@
+[package]
+name = "dev_gate"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sakanacode-sdk = "0.2.0"
+wit-bindgen-rt = { version = "0.44", features = ["bitflags"] }
+
+[package.metadata.component]
+package = "me:dev-gate"
+
+[package.metadata.component.target]
+path = "../core/wit/middleware/middleware.wit"
+world = "middleware-module"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1

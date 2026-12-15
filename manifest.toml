@@ -1,0 +1,24 @@
+name = "@me/dev-gate"
+version = "0.1.0"
+description = "Nudges the agent to run build/lint/test before declaring work done after it edited files."
+kind = "middleware.wasm_module"
+api_version = "1.0.0"
+source = "./dev_gate.wasm"
+trust = "sandboxed-runtime"
+
+[links]
+wasi = true
+
+[build]
+toolchain = "cargo-component"
+
+[contributes]
+hooks = ["tool.after_execute", "turn.end"]
+
+[permissions]
+middleware_actions = ["session.continue"]
+
+[limits]
+timeout_ms = 2000
+memory_mb = 16
+max_output_bytes = 65536
