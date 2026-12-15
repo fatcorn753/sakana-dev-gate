@@ -148,6 +148,224 @@ fn is_non_code(path: &str) -> bool {
     NON_CODE_EXTS.contains(&ext)
 }
 
+/// heredoc の本文を取り除く(本文中の `>` を書き込みと誤認しないため)。
+fn strip_heredocs(command: &str) -> String {
+    let mut out = String::new();
+    let mut end: Option<String> = None;
+    for line in command.lines() {
+        if let Some(delim) = &end {
+            if line.trim() == delim {
+                end = None;
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+        if let Some(pos) = line.find("<<") {
+            let rest = line[pos + 2..].trim_start_matches('-').trim_start();
+            let delim: String = rest
+                .trim_start_matches(['\'', '"'])
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if !delim.is_empty() {
+                end = Some(delim);
+            }
+        }
+    }
+    out
+}
+
+/// コマンドの区切り(`;` `&&` `||` `|` 改行)でクォートを考慮して分け、各区間を単語に分ける。
+/// リダイレクト(`>` `>>` `&>`)は ">" / ">>" の単語として返す。`2>` や `>&` は書き込み先ではないので捨てる。
+fn split_segments(command: &str) -> Vec<Vec<String>> {
+    let mut segs: Vec<Vec<String>> = vec![Vec::new()];
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+    let mut push = |cur: &mut String, segs: &mut Vec<Vec<String>>| {
+        if !cur.is_empty() {
+            segs.last_mut().unwrap().push(std::mem::take(cur));
+        }
+    };
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if c == '\\' && q == '"' {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            } else {
+                cur.push(c);
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => quote = Some(c),
+            '\\' => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            c if c.is_whitespace() && c != '\n' => push(&mut cur, &mut segs),
+            '\n' | ';' | '|' => {
+                push(&mut cur, &mut segs);
+                if segs.last().map_or(false, |s| !s.is_empty()) {
+                    segs.push(Vec::new());
+                }
+                while chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+            }
+            '&' => {
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                    push(&mut cur, &mut segs);
+                    segs.push(Vec::new());
+                } else if chars.peek() == Some(&'>') {
+                    // `&>` と `&>>`: 標準出力と標準エラーをファイルへ
+                    chars.next();
+                    let append = chars.peek() == Some(&'>');
+                    if append {
+                        chars.next();
+                    }
+                    push(&mut cur, &mut segs);
+                    segs.last_mut().unwrap().push(if append { OP_APPEND } else { OP_WRITE }.to_string());
+                } else {
+                    cur.push(c);
+                }
+            }
+            '>' => {
+                // 直前が数字だけの単語なら fd 指定(`2>`)。標準エラーなどは書き込み先として数えない。
+                let fd = !cur.is_empty() && cur.chars().all(|d| d.is_ascii_digit());
+                let append = chars.peek() == Some(&'>');
+                if append {
+                    chars.next();
+                }
+                let dup = chars.peek() == Some(&'&');
+                if fd || dup {
+                    cur.clear();
+                    if dup {
+                        chars.next();
+                        // `>&2` などの宛先は読み捨てる
+                        while chars.peek().map_or(false, |d| d.is_ascii_digit() || *d == '-') {
+                            chars.next();
+                        }
+                    } else {
+                        segs.last_mut().unwrap().push(OP_ERR.to_string());
+                    }
+                } else {
+                    push(&mut cur, &mut segs);
+                    segs.last_mut().unwrap().push(if append { OP_APPEND } else { OP_WRITE }.to_string());
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    push(&mut cur, &mut segs);
+    segs.into_iter().filter(|s| !s.is_empty()).collect()
+}
+
+/// リダイレクト演算子の印。クォート内の文字としての `>` と区別するため、通常の文字列とは別の値にする。
+const OP_WRITE: &str = "\u{0}>";
+const OP_APPEND: &str = "\u{0}>>";
+const OP_ERR: &str = "\u{0}2>";
+
+/// 検証の対象にならない書き込み先(デバイス・一時領域)。
+fn is_scratch(path: &str) -> bool {
+    ["/dev/", "/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/"]
+        .iter()
+        .any(|p| path.starts_with(p))
+}
+
+/// `bash` コマンドが書き換えるファイルを推定する(`>` `>>` `tee` `sed -i` `perl -i` `cp` `mv`)。
+/// 推定できないもの(`python script.py` が書くファイルなど)は拾えない。
+pub fn bash_written_paths(command: &str) -> Vec<String> {
+    let cleaned = strip_heredocs(command);
+    let mut paths = Vec::new();
+    for words in split_segments(&cleaned) {
+        let mut i = 0;
+        while i < words.len() {
+            if (words[i] == OP_WRITE || words[i] == OP_APPEND) && i + 1 < words.len() {
+                paths.push(words[i + 1].clone());
+                i += 2;
+                continue;
+            }
+            if words[i] == OP_ERR {
+                i += 2; // 標準エラーの出力先は数えない
+                continue;
+            }
+            i += 1;
+        }
+        // リダイレクトの宛先を除いた引数列
+        let mut plain: Vec<&str> = Vec::new();
+        let mut skip = false;
+        for w in &words {
+            if skip {
+                skip = false;
+                continue;
+            }
+            if w == OP_WRITE || w == OP_APPEND || w == OP_ERR {
+                skip = true;
+                continue;
+            }
+            plain.push(w);
+        }
+        let Some(&cmd) = plain.first() else { continue };
+        let cmd = cmd.rsplit('/').next().unwrap_or(cmd);
+        let rest = &plain[1..];
+        match cmd {
+            "tee" => paths.extend(rest.iter().filter(|w| !w.starts_with('-')).map(|w| w.to_string())),
+            "cp" | "mv" => {
+                let operands: Vec<&&str> = rest.iter().filter(|w| !w.starts_with('-')).collect();
+                if operands.len() >= 2 {
+                    paths.push(operands[operands.len() - 1].to_string());
+                }
+            }
+            "sed" | "perl" => {
+                let in_place = rest.iter().any(|w| {
+                    *w == "--in-place"
+                        || w.starts_with("--in-place=")
+                        || (w.starts_with('-') && !w.starts_with("--") && (if cmd == "sed" { w[1..].starts_with('i') } else { w.contains('i') }))
+                });
+                if in_place {
+                    let mut script_seen = false;
+                    let mut k = 0;
+                    let mut files: Vec<String> = Vec::new();
+                    while k < rest.len() {
+                        let w = rest[k];
+                        if w == "-e" || w == "-f" {
+                            script_seen = true;
+                            k += 2;
+                            continue;
+                        }
+                        if w.starts_with('-') {
+                            // `-pi -e '...'` のように -e が別にあるとき、スクリプトは -e の次
+                            if w.ends_with('e') && w.len() > 1 && cmd == "perl" {
+                                script_seen = true;
+                                k += 2;
+                                continue;
+                            }
+                            k += 1;
+                            continue;
+                        }
+                        if !script_seen {
+                            script_seen = true;
+                        } else {
+                            files.push(w.to_string());
+                        }
+                        k += 1;
+                    }
+                    paths.extend(files);
+                }
+            }
+            _ => {}
+        }
+    }
+    paths
+}
+
 fn is_verify_command(command: &str) -> bool {
     let lower = command.to_lowercase();
     VERIFY_PATTERNS.iter().any(|p| lower.contains(p))
@@ -190,6 +408,13 @@ pub fn on_tool_after(mut state: State, tool_name: &str, tool_input: &str, result
         if is_verify_command(&cmd) && verify_passed(success, result) {
             state.dirty = false;
             state.nudges = 0;
+        } else if success {
+            // `bash` 経由の書き換え。ドキュメント・一時領域だけなら無視する。
+            let written = bash_written_paths(&cmd);
+            if written.iter().any(|p| !is_non_code(p) && !is_scratch(p)) {
+                state.dirty = true;
+                state.nudges = 0;
+            }
         }
     }
     state
@@ -369,5 +594,60 @@ mod tests {
         let (s, a) = process(&ev);
         assert!(a.is_empty());
         assert!(!s.dirty);
+    }
+
+    fn paths(c: &str) -> Vec<String> { bash_written_paths(c) }
+    fn sv(v: &[&str]) -> Vec<String> { v.iter().map(|s| s.to_string()).collect() }
+
+    #[test]
+    fn bash_redirect_targets() {
+        assert_eq!(paths("echo hi > src/a.rs"), sv(&["src/a.rs"]));
+        assert_eq!(paths("echo hi >> src/a.rs"), sv(&["src/a.rs"]));
+        assert_eq!(paths("cat x &> out.rs"), sv(&["out.rs"]));
+        assert!(paths("cargo build 2>&1 | tail -3").is_empty());
+        assert!(paths("ls 2>/dev/null").is_empty());
+        assert!(paths("echo a > /dev/null").contains(&"/dev/null".to_string()));
+        assert!(paths("echo '>' and \"a > b\"").is_empty());
+    }
+
+    #[test]
+    fn bash_heredoc_body_is_ignored() {
+        let c = "cat > src/a.py <<'EOF'\nif x > 1:\n    y = a >> 2\nEOF\npython3 src/a.py";
+        assert_eq!(paths(c), sv(&["src/a.py"]));
+    }
+
+    #[test]
+    fn bash_sed_perl_tee_cp_mv() {
+        assert_eq!(paths("sed -i 's/a/b/' src/a.rs src/b.rs"), sv(&["src/a.rs", "src/b.rs"]));
+        assert_eq!(paths("sed -i.bak -e 's/a/b/' a.py"), sv(&["a.py"]));
+        assert_eq!(paths("sed -i '' 's/a/b/' src/a.py"), sv(&["src/a.py"])); // macOS 形式
+        assert!(paths("sed -n '1,9p' a.py").is_empty());
+        assert_eq!(paths("perl -pi -e 's/a/b/' a.py"), sv(&["a.py"]));
+        assert!(paths("perl -ne 'print' a.py").is_empty());
+        assert_eq!(paths("echo x | tee -a log.txt app.py"), sv(&["log.txt", "app.py"]));
+        assert_eq!(paths("cp a.rs b.rs"), sv(&["b.rs"]));
+        assert_eq!(paths("mv -f a.rs dir/b.rs"), sv(&["dir/b.rs"]));
+        assert_eq!(paths("cd x && sed -i 's/a/b/' f.go; ls"), sv(&["f.go"]));
+    }
+
+    #[test]
+    fn bash_write_marks_dirty_unless_doc_or_scratch() {
+        let run = |cmd: &str| {
+            let input = serde_json::to_string(&json!({"command": cmd})).unwrap();
+            on_tool_after(State::default(), "bash", &input, "", true).dirty
+        };
+        assert!(run("sed -i 's/a/b/' src/main.rs"));
+        assert!(run("echo x >> app.py"));
+        assert!(!run("echo x >> README.md"));
+        assert!(!run("echo x > /tmp/scratch.py"));
+        assert!(!run("grep foo src/a.rs"));
+        assert!(!run("cargo build 2>&1 | tail"));
+    }
+
+    #[test]
+    fn bash_verify_with_redirect_stays_clean() {
+        let input = serde_json::to_string(&json!({"command": "cargo test > result.json"})).unwrap();
+        let dirty = State { dirty: true, nudges: 0 };
+        assert!(!on_tool_after(dirty, "bash", &input, "test result: ok", true).dirty);
     }
 }
